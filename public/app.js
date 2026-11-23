@@ -97,6 +97,20 @@ function wireConsent() {
   document.querySelectorAll(".smsc").forEach((el) => el.onchange = (e) => { D.smsConsent = e.target.checked; D.smsConsentAt = e.target.checked ? new Date().toISOString() : null; save(); });
 }
 
+// ---------- reopen a saved quote / deal ----------
+async function offerSaved(x) {
+  let r;
+  try { r = await api("/saved?contactId=" + encodeURIComponent(x.id)); } catch { return; }
+  if (!r?.draft) return;
+  const when = new Date(r.savedAt).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" });
+  const what = r.kind === "deal" ? `the sold deal${r.jobNumber ? ` (${r.jobNumber})` : ""}` : "the quote";
+  if (!confirm(`${x.firstName} ${x.lastName} has ${what} saved on ${when}. Load everything that was filled out? This replaces what's on the form now.`)) return;
+  D = { ...newDraft(), ...r.draft, contactId: x.id };
+  delete D.signatures;
+  save(); render(); window.scrollTo(0, 0);
+  toast(r.kind === "deal" ? "Sold deal loaded" : "Saved quote loaded", 2500);
+}
+
 // ---------- main form ----------
 async function form() {
   $("#who").hidden = false; $("#back").hidden = true;
@@ -197,6 +211,7 @@ function render() {
           const x = contacts[+b.dataset.p];
           Object.assign(D.customer, { first: x.firstName, last: x.lastName, address: x.address, city: x.city, state: x.state || D.customer.state, zip: x.zip, phone: x.phone, email: x.email });
           D.contactId = x.id; save(); render(); toast("Customer filled in");
+          offerSaved(x);
         }));
       } catch (err) { toast(err.message); }
     }, 350);
@@ -315,9 +330,9 @@ async function saveLead() {
   if (!confirm(`Save ${p.customer.first} ${p.customer.last} as a lead in the follow-up pipeline?`)) return;
   const b = $("#asLead"); b.disabled = true; b.innerHTML = '<span class="spinner"></span>';
   try {
-    const r = await api("/lead", { deal: p });
+    const r = await api("/lead", { deal: p, draft: D, photos: D.photos.map((x, i) => ({ key: x.key, caption: `Staircase photo ${i + 1}` })) });
     store.del(DRAFT);
-    done({ title: "Lead saved", sub: `${p.customer.first} ${p.customer.last} is in ${r.ghl.stage ? `"${r.ghl.stage}"` : "the Sales Pipeline"}. Follow-up starts from GoHighLevel.`, ghl: r.ghl });
+    done({ title: "Lead saved", sub: `${p.customer.first} ${p.customer.last} is in ${r.ghl.stage ? `"${r.ghl.stage}"` : "the Sales Pipeline"}. Follow-up starts from GoHighLevel.${r.savedForm ? " To pick this quote back up, search their name in this app." : ""}`, ghl: r.ghl, link: r.link, subject: `Quote ${p.customer.last}` });
   } catch (e) { toast(e.message, 4000); b.disabled = false; b.textContent = "Save as lead"; }
 }
 
@@ -348,7 +363,7 @@ function reviewDeal() {
   wireConsent();
   const pads = { owner1: signaturePad($("#s1")), rep: signaturePad($("#sr")) };
   if (p.customer2) pads.owner2 = signaturePad($("#s2"));
-  const body = () => ({ deal: { ...p, smsConsent: D.smsConsent, smsConsentAt: D.smsConsentAt, signatures: Object.fromEntries(Object.entries(pads).map(([k, v]) => [k, v.toDataURL()])) }, photos: D.photos.map((x, i) => ({ key: x.key, caption: `Staircase photo ${i + 1}` })), idPhoto: p.payType === "Finance" && D.idPhoto ? { key: D.idPhoto.key } : null });
+  const body = () => ({ draft: D, deal: { ...p, smsConsent: D.smsConsent, smsConsentAt: D.smsConsentAt, signatures: Object.fromEntries(Object.entries(pads).map(([k, v]) => [k, v.toDataURL()])) }, photos: D.photos.map((x, i) => ({ key: x.key, caption: `Staircase photo ${i + 1}` })), idPhoto: p.payType === "Finance" && D.idPhoto ? { key: D.idPhoto.key } : null });
   $("#prev").onclick = async () => {
     const b = $("#prev"); b.disabled = true; b.innerHTML = '<span class="spinner"></span>';
     try { const r = await api("/preview", body(), true); await viewPdf(await r.blob(), `PREVIEW ${subject}.pdf`, "Preview (not sent yet)"); }
@@ -364,16 +379,23 @@ function reviewDeal() {
     try {
       const r = await api("/deal", body());
       if (r.email.ok) store.del(DRAFT);
-      done({ title: r.email.ok ? "Deal submitted" : "Saved, but the email didn't send", sub: r.email.ok ? `${subject} was emailed to the HomePro team.` : `Email error: ${r.email.error}`, link: r.link, ghl: r.ghl, bad: !r.email.ok, packetKey: r.packetKey, subject, oppId: r.oppId });
+      done({ title: r.email.ok ? "Deal submitted" : "Saved, but the email didn't send", sub: r.email.ok ? `${subject} was emailed to the HomePro team.` : `Email error: ${r.email.error}`, customer: r.customerEmail, link: r.link, ghl: r.ghl, bad: !r.email.ok, packetKey: r.packetKey, subject, oppId: r.oppId });
     } catch (e) { toast(e.message, 5000); $("#go").disabled = false; $("#go").textContent = "Submit deal"; }
   };
+}
+
+function customerLine(c) {
+  if (!c) return "";
+  if (c.ok) return `Customer copy emailed to ${c.to}${c.redirected ? " (test mode: it went to your test address instead)" : ""}.`;
+  if (c.skipped) return "No customer email on file, so no customer copy was sent.";
+  return `Customer copy didn't send: ${c.error}`;
 }
 
 function done(d) {
   $("#back").hidden = true; window.scrollTo(0, 0);
   const bad = (d.ghl?.log || []).filter((s) => !s.ok);
   const missing = d.ghl?.missing || [];
-  app.innerHTML = `<div class="card" style="text-align:center;padding:26px 16px"><div style="font-size:40px">${d.bad ? "⚠️" : "✅"}</div><h1 style="margin:6px 0">${esc(d.title)}</h1><p class="muted">${esc(d.sub)}</p>
+  app.innerHTML = `<div class="card" style="text-align:center;padding:26px 16px"><div style="font-size:40px">${d.bad ? "⚠️" : "✅"}</div><h1 style="margin:6px 0">${esc(d.title)}</h1><p class="muted">${esc(d.sub)}</p>${d.customer ? `<p class="small ${d.customer.ok || d.customer.skipped ? "muted" : ""}">${esc(customerLine(d.customer))}</p>` : ""}
     ${d.bad && d.packetKey ? `<button class="btn" id="retry">Retry email</button>` : ""}
     ${d.link ? `<div class="row" style="margin-top:16px"><button class="btn secondary" id="view" style="margin:0">View packet</button><button class="btn secondary" id="dl" style="margin:0">Save / share</button></div>` : ""}</div>
     ${bad.length || missing.length ? `<div class="notice"><b>GoHighLevel needs a look:</b><ul>${bad.map((s) => `<li>${esc(s.step)}<br><span class="small muted">${esc(s.error)}</span></li>`).join("")}${missing.length ? `<li>Fields not found: ${esc(missing.join(", "))}</li>` : ""}</ul></div>` : `<p class="muted">Synced to GoHighLevel.</p>`}
@@ -392,7 +414,7 @@ function done(d) {
       const r = await api("/resend", { packetKey: d.packetKey, subject: d.subject, oppId: d.oppId });
       if (!r.ok) throw new Error(r.error);
       store.del(DRAFT);
-      done({ ...d, bad: false, title: "Deal submitted", sub: `${d.subject} was emailed to the HomePro team.` });
+      done({ ...d, bad: false, title: "Deal submitted", sub: `${d.subject} was emailed to the HomePro team.`, customer: r.customerEmail || d.customer });
     } catch (e) { toast("Still failing: " + e.message, 6000); b.disabled = false; b.textContent = "Retry email"; }
   };
 }

@@ -2,7 +2,7 @@
 import { randomUUID, timingSafeEqual } from "node:crypto";
 import { getStore } from "../../lib/blobs.mjs";
 import * as ghl from "../../lib/ghl.mjs";
-import { sendPacket, recipients } from "../../lib/mail.mjs";
+import { sendPacket, sendCustomerCopy, recipients } from "../../lib/mail.mjs";
 import { checkPin, issueToken, validToken, sign } from "../../lib/auth.mjs";
 import { buildPacket, validate, balance, lastName, fullName, liftSummary, hasFoldingRail, PRODUCTS, VPLS, VPL_FEATURES, EXTRAS, GRAB_BARS } from "../../lib/docs.mjs";
 
@@ -13,6 +13,28 @@ const fail = (msg, status = 400) => json({ error: msg }, status);
 const todayET = () => new Date().toLocaleDateString("en-CA", { timeZone: "America/New_York" });
 const photos = () => getStore({ name: "photos", consistency: "strong" });
 const packets = () => getStore({ name: "packets", consistency: "strong" });
+// Saved form data per GHL contact, so a quote (or sold deal) can be reopened later in the app.
+const saved = () => getStore({ name: "saved-forms", consistency: "strong" });
+const money = (n) => Number(n || 0).toLocaleString("en-US", { style: "currency", currency: "USD" });
+const isEmail = (e) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(e || "").trim());
+
+/** Keep everything needed to refill the form; never keep signatures. */
+function cleanDraft(draft) {
+  if (!draft || typeof draft !== "object") return null;
+  const { signatures, ...rest } = draft;
+  void signatures;
+  return rest;
+}
+async function saveForm(contactId, kind, draft, extra = {}) {
+  const dr = cleanDraft(draft);
+  if (!contactId || !dr) return null;
+  const rec = { kind, savedAt: new Date().toISOString(), draft: { ...dr, contactId }, ...extra };
+  await saved().setJSON(String(contactId), rec);
+  return rec;
+}
+function fileLink(req, key) {
+  return `${new URL(req.url).origin}/api/file?k=${encodeURIComponent(key)}&s=${sign("file:" + key)}`;
+}
 const safe = (s) => String(s || "").replace(/[^a-z0-9]+/gi, "-").replace(/^-|-$/g, "").slice(0, 40);
 
 const GHL_PRODUCT = {
@@ -65,11 +87,11 @@ async function loadPhotos(list) {
 async function savePacket(req, d, pdf) {
   const key = `${safe(d.jobNumber)}/${Date.now()}-${safe(d.jobNumber)}-${safe(lastName(d))}.pdf`;
   await packets().set(key, pdf, { metadata: { name: `${d.jobNumber} ${lastName(d)}.pdf` } });
-  return { key, link: `${new URL(req.url).origin}/api/file?k=${encodeURIComponent(key)}&s=${sign("file:" + key)}` };
+  return { key, link: fileLink(req, key) };
 }
 
 /** Contact + opportunity in GHL. Never throws: returns a log of steps. */
-async function syncGhl(d, mode, { packetPdf, packetLink } = {}) {
+async function syncGhl(d, mode, { packetPdf, packetLink, customerEmail, quoteLink } = {}) {
   const log = [];
   const step = async (name, fn) => { try { const r = await fn(); log.push({ step: name, ok: true }); return r; } catch (e) { log.push({ step: name, ok: false, error: String(e.message || e).slice(0, 400) }); return null; } };
   const contactId = await step("Save customer contact", () => ghl.upsertContact(d.customer));
@@ -93,7 +115,7 @@ async function syncGhl(d, mode, { packetPdf, packetLink } = {}) {
     });
     oppId = r?.id; missing = r?.missing || [];
     await step("Tag contact", () => ghl.addTags(contactId, ["stairlift-lead"]));
-    if (d.leadNotes || d.notes) await step("Add note", () => ghl.addNote(contactId, `Lead (in-home quote${d.price ? ` ${Number(d.price).toLocaleString("en-US", { style: "currency", currency: "USD" })}` : ""}): ${d.leadNotes || d.notes}`));
+    await step("Add note", () => ghl.addNote(contactId, `Lead (in-home quote${d.price ? ` ${money(d.price)}` : ""})${d.leadNotes || d.notes ? `: ${d.leadNotes || d.notes}` : ""}${quoteLink ? `\nQuote packet (unsigned): ${quoteLink}` : ""}\nTo reopen this quote, search the customer's name in the HomePro app.`));
     return { log, contactId, oppId, missing, stage: sales?.stageName };
   }
   // Deal: close out the sales opportunity, open one in the Deal Pipeline
@@ -121,7 +143,7 @@ async function syncGhl(d, mode, { packetPdf, packetLink } = {}) {
     }
   }
   await step("Tag contact", () => ghl.addTags(contactId, ["stairlift-sold"]));
-  await step("Add note", () => ghl.addNote(contactId, `SOLD ${d.jobNumber}: ${Number(d.price).toLocaleString("en-US", { style: "currency", currency: "USD" })} ${d.payType}, deposit ${Number(d.deposit || 0).toLocaleString("en-US", { style: "currency", currency: "USD" })}.${packetLink ? `\nJob packet: ${packetLink}` : ""}`));
+  await step("Add note", () => ghl.addNote(contactId, `SOLD ${d.jobNumber}: ${Number(d.price).toLocaleString("en-US", { style: "currency", currency: "USD" })} ${d.payType}, deposit ${Number(d.deposit || 0).toLocaleString("en-US", { style: "currency", currency: "USD" })}.${packetLink ? `\nJob packet: ${packetLink}` : ""}${customerEmail?.ok ? `\nCustomer copy emailed to ${customerEmail.to}.` : customerEmail?.skipped ? "\nNo customer email on file, so no customer copy was sent." : customerEmail ? `\nCustomer copy NOT sent (${customerEmail.error}).` : ""}`));
   return { log, contactId, oppId, missing, stage: deal?.stageName };
 }
 
@@ -132,6 +154,41 @@ function dealErrors(d, photoCount) {
   if (d.customer2 && !d.signatures?.owner2) e.push("second homeowner signature");
   if ((d.lifts || []).length && photoCount < 1) e.push("at least one staircase photo");
   return e;
+}
+
+const customerText = (d) => `Hi ${d.customer.first},
+
+Thank you for choosing HomePro Mobility! Attached is a copy of your signed agreement and order for your stairlift${d.jobNumber ? ` (job ${d.jobNumber})` : ""}.
+
+Contract price: ${money(d.price)}
+Deposit: ${money(d.deposit)}
+Balance due: ${money(balance(d))}
+Payment: ${d.payType || ""}
+Install date: ${d.installDate || "We'll call you to schedule"}
+
+If you have any questions, just reply to this email or call me at (843) 887-1250.
+
+CJ Dinsmore
+HomePro Mobility`;
+
+/** Email the customer their copy (agreement + order sheet; no staircase or ID photos). Never throws. */
+async function emailCustomer(d, packetKey) {
+  const to = String(d.customer?.email || "").trim();
+  if (!isEmail(to)) return { ok: false, skipped: true, reason: "No customer email on file" };
+  const filename = `HomePro Mobility agreement - ${safe(lastName(d))}.pdf`;
+  const subject = `Your HomePro Mobility stairlift agreement${d.jobNumber ? ` (${d.jobNumber})` : ""}`;
+  let pdf;
+  try { pdf = await buildPacket(d, { photos: [], idPhoto: null }); }
+  catch (e) { return { ok: false, to, error: "Couldn't build the customer copy: " + String(e.message || e).slice(0, 200) }; }
+  const key = packetKey ? `${packetKey}.customer.pdf` : null;
+  try {
+    const r = await sendCustomerCopy({ to, subject, text: customerText(d), filename, pdf });
+    if (key) await packets().set(key, pdf, { metadata: { name: filename, to, subject, text: customerText(d), sent: "yes" } }).catch(() => null);
+    return { ok: true, to, redirected: r.redirected, test: r.test };
+  } catch (e) {
+    if (key) await packets().set(key, pdf, { metadata: { name: filename, to, subject, text: customerText(d), sent: "no" } }).catch(() => null);
+    return { ok: false, to, error: String(e.message || e).slice(0, 300) };
+  }
 }
 
 async function handleDeal(req, b, previewOnly) {
@@ -157,8 +214,10 @@ async function handleDeal(req, b, previewOnly) {
     email = { ok: true, to: recipients(), subject, test: r.test };
   } catch (e) { email = { ok: false, error: String(e.message || e).slice(0, 300) }; }
   d._emailed = email.ok;
-  const g = await syncGhl(d, "deal", { packetPdf: pdf, packetLink: link });
-  return json({ ok: true, email, link, packetKey: saved?.key || null, subject, oppId: g.oppId || null, ghl: g });
+  const customerEmail = await emailCustomer(d, saved?.key);
+  const g = await syncGhl(d, "deal", { packetPdf: pdf, packetLink: link, customerEmail });
+  if (g.contactId) await saveForm(g.contactId, "deal", b.draft, { jobNumber: d.jobNumber, packetLink: link }).catch(() => null);
+  return json({ ok: true, email, customerEmail, link, packetKey: saved?.key || null, subject, oppId: g.oppId || null, ghl: g });
 }
 
 async function serveFile(url) {
@@ -203,10 +262,23 @@ export default async (req) => {
       const d = { ...body.deal, date: body.deal?.date || todayET() };
       if (!d.customer?.first || !d.customer?.last) return fail("Enter the customer's first and last name");
       if (!d.customer?.phone && !d.customer?.email) return fail("Enter a phone number or email");
-      const g = await syncGhl(d, "lead");
-      return json({ ok: true, ghl: g });
+      let quote = null;
+      try {
+        const qpdf = await buildPacket({ ...d, signatures: {} }, { photos: await loadPhotos(body.photos), idPhoto: null });
+        const key = `quotes/${Date.now()}-${safe(lastName(d))}.pdf`;
+        await packets().set(key, qpdf, { metadata: { name: `Quote ${lastName(d)}.pdf` } });
+        quote = { key, link: fileLink(req, key) };
+      } catch { quote = null; }
+      const g = await syncGhl(d, "lead", { quoteLink: quote?.link });
+      const rec = g.contactId ? await saveForm(g.contactId, "lead", body.draft, { quoteLink: quote?.link || null }).catch(() => null) : null;
+      return json({ ok: true, ghl: g, savedForm: !!rec, link: quote?.link || null });
     }
     if (path === "/deal" && req.method === "POST") return await handleDeal(req, body, false);
+    if (path === "/saved") {
+      const id = (url.searchParams.get("contactId") || "").trim();
+      if (!id) return json({});
+      return json((await saved().get(id, { type: "json" })) || {});
+    }
     if (path === "/debug/opp") {
       const id = url.searchParams.get("id") || "";
       const o = await ghl.getOpp(id);
@@ -227,7 +299,17 @@ export default async (req) => {
         await sendPacket({ subject, filename: e.metadata?.name || "packet.pdf", pdf: Buffer.from(e.data), text: `${subject}\n\nAttached: signed agreement, order sheet and staircase photos.\n\nCJ Dinsmore\nHomePro Mobility` });
       } catch (err) { return json({ ok: false, error: String(err.message || err).slice(0, 300) }); }
       if (body.oppId) await ghl.updateOpp(body.oppId, { fieldsByName: { "Packet Emailed": "Yes" } }).catch(() => {});
-      return json({ ok: true, subject, to: recipients() });
+      // Customer copy that didn't go out the first time (usually the same email problem).
+      let customerEmail = null;
+      const c = await packets().getWithMetadata(key + ".customer.pdf", { type: "arrayBuffer" }).catch(() => null);
+      if (c && c.metadata?.sent !== "yes") {
+        try {
+          const r = await sendCustomerCopy({ to: c.metadata.to, subject: c.metadata.subject, text: c.metadata.text, filename: c.metadata.name, pdf: Buffer.from(c.data) });
+          await packets().set(key + ".customer.pdf", c.data, { metadata: { ...c.metadata, sent: "yes" } });
+          customerEmail = { ok: true, to: c.metadata.to, redirected: r.redirected };
+        } catch (err) { customerEmail = { ok: false, to: c.metadata.to, error: String(err.message || err).slice(0, 300) }; }
+      }
+      return json({ ok: true, subject, to: recipients(), customerEmail });
     }
     if (path === "/preview" && req.method === "POST") return await handleDeal(req, body, true);
     return fail("Not found", 404);

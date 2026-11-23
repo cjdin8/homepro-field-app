@@ -26,11 +26,21 @@ assert.ok(ph && idk);
 
 // Lead
 calls.length = 0;
-const lead = await call("/lead", { deal: { customer: { first: "Bob", last: "Buyer", phone: "8435550111", address: "", city: "", state: "SC", zip: "" }, lifts: [], extras: {}, leadNotes: "Wants to talk to his son first", price: 4999, smsConsent: true, smsConsentAt: "2026-11-05T19:00:00Z" } });
+const leadDeal = { customer: { first: "Bob", last: "Buyer", phone: "8435550111", address: "9 Harbor Rd", city: "Mount Pleasant", state: "SC", zip: "29464", email: "bob@example.com" }, lifts: [{ product: "is350", outlet: "Bottom left wall", flights: [{ steps: 14, width: 36, length: 168, side: "R" }] }], extras: { foldingRail: true }, grabBars: [], vplFeatures: {}, leadNotes: "Wants to talk to his son first", price: 4999, smsConsent: true, smsConsentAt: "2026-11-05T19:00:00Z" };
+const lead = await call("/lead", { deal: leadDeal, draft: { ...leadDeal, price: "4999", photos: [{ key: ph, thumb: "data:," }], signatures: { rep: "x" } }, photos: [{ key: ph }] });
 assert.equal(lead.ok, true, JSON.stringify(lead));
 assert.ok(lead.ghl.log.every((s) => s.ok), JSON.stringify(lead.ghl.log));
 assert.equal(opps.o1.pipelineStageId, "s3", "lead lands in Quoted - Following Up");
 assert.ok(calls.some((c) => c.path.endsWith("/tags") && c.body.tags.includes("sms-consent")), "sms-consent tag");
+assert.equal(lead.savedForm, true, "form saved for later");
+assert.ok(lead.link, "unsigned quote packet link");
+const qpdf = await fetch(base.replace("/api", "") + new URL(lead.link).pathname + new URL(lead.link).search);
+assert.equal(qpdf.headers.get("content-type"), "application/pdf");
+assert.ok(calls.some((c) => c.path.endsWith("/notes") && /Quote packet \(unsigned\): http/.test(c.body.body)), "quote link in GHL note");
+const sv = await call("/saved?contactId=c1");
+assert.equal(sv.kind, "lead"); assert.equal(sv.draft.leadNotes, "Wants to talk to his son first"); assert.equal(sv.draft.photos[0].key, ph);
+assert.equal(sv.draft.signatures, undefined, "signatures never stored"); assert.equal(sv.draft.contactId, "c1");
+assert.deepEqual(await call("/saved?contactId=nobody"), { status: 200 });
 assert.ok(calls.some((c) => c.path.endsWith("/notes") && /SMS CONSENT[\s\S]*Nov 5, 2026[\s\S]*CJ Dinsmore about my stairlift/.test(c.body.body)), "consent note");
 console.log("lead ok");
 
@@ -42,12 +52,20 @@ const deal = {
 };
 assert.match((await call("/deal", { deal: { ...deal, signatures: { rep: sig } }, photos: [{ key: ph }] })).error, /homeowner signature/);
 calls.length = 0;
-const r = await call("/deal", { deal, photos: [{ key: ph, caption: "Stairs" }], idPhoto: { key: idk } });
+const r = await call("/deal", { deal, draft: { ...deal, signatures: { rep: sig } }, photos: [{ key: ph, caption: "Stairs" }], idPhoto: { key: idk } });
 assert.equal(r.ok, true, JSON.stringify(r));
 assert.equal(r.email.ok, true, JSON.stringify(r.email));
 assert.equal(r.email.subject, "MYR281SL: Buyer");
 assert.equal(r.email.test.to.length, 4);
 assert.equal(r.email.test.attachments[0].filename, "MYR281SL Buyer.pdf");
+assert.equal(r.customerEmail.ok, true, JSON.stringify(r.customerEmail));
+assert.deepEqual(r.customerEmail.test.to, [{ address: "bob@example.com", name: "" }]);
+assert.match(r.customerEmail.test.subject, /Your HomePro Mobility stairlift agreement \(MYR281SL\)/);
+const custPdf = Buffer.from(r.customerEmail.test.attachments[0].content, "base64");
+{ const { PDFDocument } = await import("pdf-lib"); assert.equal((await PDFDocument.load(custPdf)).getPageCount(), 2, "customer copy = agreement + order sheet only"); }
+assert.ok(calls.some((c) => c.path.endsWith("/notes") && /Customer copy emailed to bob@example.com/.test(c.body.body)), "GHL note mentions customer copy");
+const sv2 = await call("/saved?contactId=c1");
+assert.equal(sv2.kind, "deal"); assert.equal(sv2.jobNumber, "MYR281SL"); assert.equal(sv2.draft.signatures, undefined);
 assert.ok(r.ghl.log.every((s) => s.ok), JSON.stringify(r.ghl.log, null, 1));
 assert.deepEqual(r.ghl.missing, []);
 assert.equal(opps.o1.status, "won", "sales opp marked won");
