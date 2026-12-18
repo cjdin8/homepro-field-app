@@ -14,6 +14,8 @@ assert.equal((await call("/login", { pin: "000000" })).status, 401);
 token = (await call("/login", { pin: "123456" })).token;
 assert.ok(token);
 const cfg = await call("/config");
+assert.equal(cfg.products.sl300.kind, "straight");
+assert.match(cfg.products.sl300.label, /Pinnacle SL300/);
 assert.equal(cfg.recipients.length, 4);
 assert.match(cfg.smsConsentText, /Reply STOP/);
 assert.equal((await call("/contacts?q=liv")).contacts[0].lastName, "Livingston");
@@ -31,6 +33,7 @@ const lead = await call("/lead", { deal: leadDeal, draft: { ...leadDeal, price: 
 assert.equal(lead.ok, true, JSON.stringify(lead));
 assert.ok(lead.ghl.log.every((s) => s.ok), JSON.stringify(lead.ghl.log));
 assert.equal(opps.o1.pipelineStageId, "s3", "lead lands in Quoted - Following Up");
+assert.deepEqual(opps.o1.customFields.find((field) => field.id === "f3").fieldValue, ["Harmar Indigo IS350"]);
 assert.ok(calls.some((c) => c.path.endsWith("/tags") && c.body.tags.includes("sms-consent")), "sms-consent tag");
 assert.equal(lead.savedForm, true, "form saved for later");
 assert.ok(lead.link, "unsigned quote packet link");
@@ -47,7 +50,7 @@ console.log("lead ok");
 // Deal (financed, with ID)
 const deal = {
   jobNumber: "MYR281SL", installDate: "TBD", customer: { first: "Bob", last: "Buyer", address: "9 Harbor Rd", city: "Mount Pleasant", state: "SC", zip: "29464", phone: "8435550111", email: "bob@example.com" },
-  lifts: [{ product: "is350", outlet: "Bottom left wall", flights: [{ steps: 14, width: 36, length: 168, side: "R" }] }], extras: {}, grabBars: [], vplFeatures: {},
+  lifts: [{ product: "sl300", outlet: "Bottom left wall", flights: [{ steps: 14, width: 36, length: 168, side: "R" }] }], extras: {}, grabBars: [], vplFeatures: {},
   stopOnLastStep: true, price: 4999, deposit: 0, payType: "Finance", signatures: { rep: sig, owner1: sig },
 };
 assert.match((await call("/deal", { deal: { ...deal, signatures: { rep: sig } }, photos: [{ key: ph }] })).error, /homeowner signature/);
@@ -65,6 +68,7 @@ const custPdf = Buffer.from(r.customerEmail.test.attachments[0].content, "base64
 { const { PDFDocument } = await import("pdf-lib"); assert.equal((await PDFDocument.load(custPdf)).getPageCount(), 2, "customer copy = agreement + order sheet only"); }
 assert.ok(calls.some((c) => c.path.endsWith("/notes") && /Customer copy emailed to bob@example.com/.test(c.body.body)), "GHL note mentions customer copy");
 const sv2 = await call("/saved?contactId=c1");
+assert.equal(sv2.draft.lifts[0].product, "sl300");
 assert.equal(sv2.kind, "deal"); assert.equal(sv2.jobNumber, "MYR281SL"); assert.equal(sv2.draft.signatures, undefined);
 assert.ok(r.ghl.log.every((s) => s.ok), JSON.stringify(r.ghl.log, null, 1));
 assert.deepEqual(r.ghl.missing, []);
@@ -72,7 +76,10 @@ assert.equal(opps.o1.status, "won", "sales opp marked won");
 const d = Object.values(opps).find((o) => o.pipelineId === "deal");
 assert.equal(d.pipelineStageId, "d1");
 const f = Object.fromEntries(d.customFields.map((x) => [x.id, x.fieldValue]));
-assert.equal(f.f0, "MYR281SL"); assert.deepEqual(f.f3, ["Harmar Indigo IS350"]); assert.equal(f.f8, "Finance"); assert.equal(f.f9, "Declined"); assert.equal(f.f10, "Yes"); assert.equal(f.f15, "Yes");
+assert.equal(f.f0, "MYR281SL");
+assert.deepEqual(f.f3, ["Harmar SL300"]);
+assert.match(f.f12, /Pinnacle SL300/);
+assert.equal(f.f8, "Finance"); assert.equal(f.f9, "Declined"); assert.equal(f.f10, "Yes"); assert.equal(f.f15, "Yes");
 const pdfRes = await fetch(base.replace("/api", "") + new URL(r.link).pathname + new URL(r.link).search);
 assert.equal(pdfRes.headers.get("content-type"), "application/pdf");
 const pdf = Buffer.from(await pdfRes.arrayBuffer());

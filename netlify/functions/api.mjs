@@ -38,6 +38,7 @@ function fileLink(req, key) {
 const safe = (s) => String(s || "").replace(/[^a-z0-9]+/gi, "-").replace(/^-|-$/g, "").slice(0, 40);
 
 const GHL_PRODUCT = {
+  sl300: "Harmar SL300",
   is350: "Harmar Indigo IS350", sl600hd: "Harmar SL600HD", hc1000out: "Handicare 1000 Outdoor", helix: "Harmar Helix Curved",
   upmodular: "Harmar UP Modular Curved", freecurve: "Handicare Freecurve", hc4000: "Handicare 4000 Curved",
 };

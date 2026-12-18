@@ -218,7 +218,15 @@ function render() {
   };
 
   // lifts
-  const addLift = (kind) => { const first = Object.entries(CFG.products).find(([, p]) => p.kind === kind)[0]; D.lifts.push({ product: first, outlet: "", flights: kind === "curved" ? [blankFlight(), blankFlight()] : [blankFlight()] }); save(); render(); };
+  const addLift = (kind) => {
+    const product = kind === "straight" && CFG.products.sl300
+      ? "sl300"
+      : Object.keys(CFG.products).find((key) => CFG.products[key].kind === kind);
+    const flights = kind === "curved" ? [blankFlight(), blankFlight()] : [blankFlight()];
+    D.lifts.push({ product, outlet: "", flights });
+    save();
+    render();
+  };
   if ($("#addStraight")) $("#addStraight").onclick = () => addLift("straight");
   if ($("#addCurved")) $("#addCurved").onclick = () => addLift("curved");
   $$(".lift").forEach((card) => {
