@@ -16,7 +16,7 @@ const DRAFT = "hp.draft";
 
 function toast(msg, ms = 2800) { const t = $("#toast"); t.textContent = msg; t.classList.add("show"); clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove("show"), ms); }
 async function api(path, body, raw = false) {
-  const res = await fetch("/api" + path, { method: body ? "POST" : "GET", headers: { "Content-Type": "application/json", ...(token ? { Authorization: "Bearer " + token } : {}) }, body: body ? JSON.stringify(body) : undefined });
+  const res = await fetch("/api" + path, { ...(path === "/config" ? { cache: "no-store" } : {}), method: body ? "POST" : "GET", headers: { "Content-Type": "application/json", ...(token ? { Authorization: "Bearer " + token } : {}) }, body: body ? JSON.stringify(body) : undefined });
   if (res.status === 401 && path !== "/login") { logout(); throw new Error("Please log in again"); }
   if (raw && res.ok) return res;
   const data = await res.json().catch(() => ({ error: "Unexpected server response" }));
@@ -114,7 +114,7 @@ async function offerSaved(x) {
 // ---------- main form ----------
 async function form() {
   $("#who").hidden = false; $("#back").hidden = true;
-  if (!CFG) { app.innerHTML = `<div class="empty"><span class="spinner"></span></div>`; try { CFG = await api("/config"); } catch (e) { app.innerHTML = `<div class="empty">${esc(e.message)}</div>`; return; } }
+  if (!CFG?.products?.sl300) { app.innerHTML = `<div class="empty"><span class="spinner"></span></div>`; try { CFG = await api("/config"); } catch (e) { app.innerHTML = `<div class="empty">${esc(e.message)}</div>`; return; } }
   D = store.get(DRAFT) || newDraft();
   render();
 }
@@ -137,6 +137,7 @@ function liftHTML(l, i) {
   return `<div class="card lift" data-l="${i}">
     <div class="split"><b>Lift ${i + 1} · ${kind === "curved" ? "Curved" : "Straight"}</b><button class="linkbtn danger" data-rmlift>Remove</button></div>
     <label>Model</label><select data-model>${models.map(([k, p]) => `<option value="${k}" ${k === l.product ? "selected" : ""}>${esc(p.label)}</option>`).join("")}</select>
+    ${kind === "straight" && CFG.products.sl300 ? `<button type="button" data-sl300 class="linkbtn" ${l.product === "sl300" ? "hidden" : ""}>Switch to Harmar Pinnacle SL300</button>` : ""}
     ${fl}
     ${kind === "curved" && l.flights.length < 3 ? `<button class="linkbtn" data-addflight>+ Add third flight</button>` : ""}
     <label>Outlet location <span class="opt">(required)</span></label><input data-outlet value="${esc(l.outlet || "")}" placeholder="e.g. bottom of stairs, left wall">
@@ -159,7 +160,7 @@ function render() {
   </div>
   <h2>Lifts</h2>
   <div id="lifts">${D.lifts.map(liftHTML).join("")}</div>
-  ${D.lifts.length < 2 ? `<div class="row"><button class="btn secondary" id="addStraight" style="margin:0">+ Straight lift</button><button class="btn secondary" id="addCurved" style="margin:0">+ Curved lift</button></div>` : ""}
+  ${D.lifts.length < 2 ? `<div class="row"><button class="btn secondary" id="addStraight" style="margin:0">+ Straight lift${CFG.products.sl300 ? " · SL300" : ""}</button><button class="btn secondary" id="addCurved" style="margin:0">+ Curved lift</button></div>` : ""}
   <h2>VPL</h2><div class="card">
     <label for="vpl">Vertical platform lift</label><select id="vpl"><option value="">None</option>${Object.entries(CFG.vpls).map(([k, v]) => `<option value="${k}" ${D.vpl === k ? "selected" : ""}>${k}: up to ${v.max}"</option>`).join("")}</select>
     <div id="vplf" ${D.vpl ? "" : "hidden"}><label>VPL features</label><div class="checks">${Object.entries(CFG.vplFeatures).map(([k, v]) => `<label class="check"><input type="checkbox" data-vf="${k}" ${D.vplFeatures[k] ? "checked" : ""}> ${esc(v.label)}${v.qty ? `<input class="qty" data-vfq="${k}" inputmode="numeric" value="${esc(D.vplFeatures[k] || 2)}">` : ""}</label>`).join("")}</div></div>
@@ -232,7 +233,17 @@ function render() {
   $$(".lift").forEach((card) => {
     const l = D.lifts[+card.dataset.l];
     card.querySelector("[data-rmlift]").onclick = () => { if (confirm("Remove this lift?")) { D.lifts.splice(+card.dataset.l, 1); save(); render(); } };
-    card.querySelector("[data-model]").onchange = (e) => { l.product = e.target.value; save(); };
+    const model = card.querySelector("[data-model]");
+    const switchSL300 = card.querySelector("[data-sl300]");
+    model.onchange = () => {
+      l.product = model.value;
+      if (switchSL300) switchSL300.hidden = l.product === "sl300";
+      save();
+    };
+    if (switchSL300) switchSL300.onclick = () => {
+      model.value = "sl300";
+      model.dispatchEvent(new Event("change", { bubbles: true }));
+    };
     card.querySelector("[data-outlet]").oninput = (e) => { l.outlet = e.target.value; save(); };
     const af = card.querySelector("[data-addflight]"); if (af) af.onclick = () => { l.flights.push(blankFlight()); save(); render(); };
     $$(".flight", card).forEach((fe) => {
